@@ -615,6 +615,65 @@ private object FastbootUsb {
     }
 }
 
+private object BootImageAnalyzer {
+    fun analyze(prefix: ByteArray, prefixCount: Int, totalBytes: Long): BootHeaderReport? {
+        if (prefixCount < 48 || totalBytes < 2048L) return null
+        val buffer = ByteBuffer.wrap(prefix).order(ByteOrder.LITTLE_ENDIAN)
+
+        val kernelSize = buffer.getInt(8).toLong() and 0xffffffffL
+        val ramdiskSize = buffer.getInt(16).toLong() and 0xffffffffL
+        val secondSize = buffer.getInt(24).toLong() and 0xffffffffL
+        val pageSize = buffer.getInt(36).toLong() and 0xffffffffL
+        val headerVersion = buffer.getInt(40)
+
+        val productBytes = prefix.copyOfRange(48, 64)
+        val productName = String(productBytes, Charset.forName("US-ASCII"))
+            .substringBefore('\u0000').trim()
+
+        val sanePage = pageSize in 512L..65536L && (pageSize and (pageSize - 1L)) == 0L
+        val saneVersion = headerVersion in 0..2
+        val sizesPresent = kernelSize > 0L && ramdiskSize > 0L
+        val computedEnd = if (sanePage) {
+            pageSize + alignToPage(kernelSize, pageSize) +
+                alignToPage(ramdiskSize, pageSize) +
+                alignToPage(secondSize, pageSize)
+        } else {
+            Long.MAX_VALUE
+        }
+        val layoutValid = sanePage && saneVersion && sizesPresent &&
+            computedEnd <= totalBytes && totalBytes <= 256L * 1024L * 1024L
+
+        return BootHeaderReport(
+            version = headerVersion,
+            pageSize = pageSize,
+            kernelSize = kernelSize,
+            ramdiskSize = ramdiskSize,
+            secondSize = secondSize,
+            productName = productName,
+            layoutValid = layoutValid
+        )
+    }
+
+    private fun alignToPage(value: Long, pageSize: Long): Long {
+        if (value == 0L) return 0L
+        if (value > Long.MAX_VALUE - pageSize) return Long.MAX_VALUE
+        return ((value + pageSize - 1L) / pageSize) * pageSize
+    }
+}
+
+private fun parseFastbootSize(raw: String): Long? {
+    val value = Regex("(?i)0x[0-9a-f]+|[0-9]+").find(raw)?.value ?: return null
+    return try {
+        if (value.startsWith("0x", ignoreCase = true)) {
+            value.substring(2).toLong(16)
+        } else {
+            value.toLong()
+        }
+    } catch (_: NumberFormatException) {
+        null
+    }
+}
+
 private object FastbootReader {
     fun readDevice(manager: UsbManager, device: UsbDevice): FastbootReadResult {
         val endpoints = FastbootUsb.locate(device)
@@ -643,6 +702,14 @@ private object FastbootReader {
             val userspace = query(connection, endpoints, "is-userspace")
             val unlocked = query(connection, endpoints, "unlocked")
             val secure = query(connection, endpoints, "secure")
+            val bootPartitionSizeRaw = query(connection, endpoints, "partition-size:boot")
+            val maxDownloadSizeRaw = query(connection, endpoints, "max-download-size")
+            val hasBootSlotRaw = query(connection, endpoints, "has-slot:boot")
+            val currentSlot = if (hasBootSlotRaw.equals("yes", ignoreCase = true)) {
+                query(connection, endpoints, "current-slot")
+            } else {
+                ""
+            }
 
             val isTiare = product.equals("tiare", ignoreCase = true)
             val oemDeviceInfo = if (isTiare && parseBooleanState(unlocked) == null) {
@@ -660,6 +727,23 @@ private object FastbootReader {
                 false -> "مغلق حسب رد محمّل الإقلاع"
                 null -> "غير معروف؛ لم يقدم الجهاز قيمة مؤكدة"
             }
+            val bootPartitionSize = parseFastbootSize(bootPartitionSizeRaw)
+            val maxDownloadSize = parseFastbootSize(maxDownloadSizeRaw)
+            val hasBootSlot = when (hasBootSlotRaw.lowercase()) {
+                "yes", "true", "1" -> true
+                "no", "false", "0" -> false
+                else -> null
+            }
+
+            val snapshot = FastbootDeviceSnapshot(
+                product = product,
+                unlocked = unlockedState,
+                secure = secure.trim().lowercase(),
+                bootPartitionSize = bootPartitionSize,
+                maxDownloadSize = maxDownloadSize,
+                hasBootSlot = hasBootSlot,
+                currentSlot = currentSlot.trim().lowercase()
+            )
 
             val summary = buildString {
                 appendLine("هوية المنتج (product): $product")
@@ -670,6 +754,10 @@ private object FastbootReader {
                 if (oemDeviceInfo.isNotBlank()) {
                     appendLine("استجابة OEM device-info: $oemDeviceInfo")
                 }
+                appendLine("حجم قسم boot: ${bootPartitionSize?.let { "$it bytes (%.2f MiB)".format(it / (1024.0 * 1024.0)) } ?: bootPartitionSizeRaw}")
+                appendLine("أقصى حجم تنزيل: ${maxDownloadSize?.let { "$it bytes" } ?: maxDownloadSizeRaw}")
+                appendLine("قسم boot بنظام slots: $hasBootSlotRaw")
+                if (currentSlot.isNotBlank()) appendLine("الـ slot الحالي: $currentSlot")
                 appendLine("قيمة secure: $secure")
                 appendLine()
                 appendLine(
@@ -685,7 +773,8 @@ private object FastbootReader {
 
             return FastbootReadResult(
                 "اكتمل فحص Fastboot للقراءة فقط.",
-                summary
+                summary,
+                snapshot
             )
         } catch (exception: Exception) {
             return FastbootReadResult(
@@ -710,13 +799,13 @@ private object FastbootReader {
         }
     }
 
-    private fun query(
+    fun query(
         connection: UsbDeviceConnection,
         endpoints: FastbootEndpoints,
         variable: String
     ): String = runCommand(connection, endpoints, "getvar:$variable")
 
-    private fun runCommand(
+    fun runCommand(
         connection: UsbDeviceConnection,
         endpoints: FastbootEndpoints,
         commandText: String
@@ -773,7 +862,7 @@ private object FastbootReader {
                     }
                 }
                 "DATA" -> {
-                    return "رد DATA غير متوقع في أمر قراءة؛ أُوقف الفحص دون نقل بيانات"
+                    return "DATA$payload"
                 }
                 else -> {
                     return "رد Fastboot غير معروف: $packet"
