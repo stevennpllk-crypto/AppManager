@@ -1,46 +1,48 @@
 # OTG pro
 
-الإصدار الحالي: **1.1.0** (نسخة تشخيص تجريبية).
+الإصدار الحالي: **1.2.0** — تطبيق تشخيص Android أصلي بلغة Kotlin وJetpack Compose.
 
-تطبيق Android أصلي بلغة Kotlin وJetpack Compose لفحص اتصال USB OTG وقراءة بعض متغيرات Fastboot من هاتف متصل.
+## الأجهزة المستهدفة
 
-## الأجهزة المستهدفة في هذا المشروع
-
-- الهاتف المضيف: Redmi A3x يعمل بنظام Android حديث ويدعم USB Host/OTG.
+- الهاتف المضيف: Redmi A3x مع Android وUSB Host/OTG.
 - الهاتف المتصل: Xiaomi Redmi Go، الاسم الرمزي المتوقع `tiare`، ويجب أن يكون في وضع Fastboot.
 
-## ما الذي ينفذه الإصدار الحالي؟
+## الوظائف الحالية
 
-- يعرض أجهزة USB التي يكتشفها Android عبر `UsbManager`.
-- يطلب إذن USB بالطريقة الرسمية من Android.
-- يبحث عن واجهة Fastboot القياسية عبر USB Bulk endpoints.
-- يقرأ فقط المتغيرات `product` و`version` و`version-bootloader` و`is-userspace` و`unlocked` و`secure` باستخدام أوامر `getvar`.
-- يتعامل مع ردود Fastboot من نوع `INFO` و`TEXT`، ويواصل انتظار الرد النهائي `OKAY` أو `FAIL`.
-- يميز بين القيمة غير المدعومة والرد الفارغ وانتهاء المهلة، ولا يحوّل الرد الفارغ إلى حالة نجاح.
-- يقارن قيمة `product` بالاسم المتوقع `tiare` ويعرض حالة Bootloader عندما يرد الجهاز بقيمة واضحة.
-- إذا لم يدعم الجهاز `getvar:unlocked`، يجرب استعلام `oem device-info` للقراءة فقط بعد تطابق المنتج مع `tiare`؛ وإذا لم يرد الجهاز بقيمة صريحة، تبقى الحالة غير معروفة.
-- يسمح باختيار ملف محلي لفحص ترويسة `ANDROID!` وحساب SHA-256 باستخدام القراءة المتدفقة، دون رفع الملف أو تحميله كاملاً في الذاكرة.
+- اكتشاف أجهزة USB وعرض VID/PID والاسم الذي يقدمه الجهاز.
+- طلب إذن USB من Android باستخدام `UsbManager`.
+- تحديد واجهة Fastboot ذات bulk IN/OUT endpoints.
+- قراءة `product` و`version` و`version-bootloader` و`is-userspace` و`unlocked` و`secure`.
+- محاولة قراءة حالة Xiaomi عبر `oem device-info` للقراءة فقط عندما لا يعرض المتغير `unlocked` قيمة واضحة، وبعد التحقق من أن المنتج هو `tiare`.
+- قراءة `partition-size:boot` و`max-download-size` و`has-slot:boot` و`current-slot` عندما يدعمها محمّل الإقلاع.
+- تحليل صورة boot محلياً: ترويسة `ANDROID!`، وإصدار الترويسة، وحجم الصفحة، وأحجام kernel وramdisk وsecond stage، واسم المنتج إن توفر، وحساب SHA-256.
+- يضع فحص الجاهزية علامات تحفظية؛ يستهدف Redmi Go بنمط boot header v0 الخاص بأجهزة Android 8.1. لا يثبت الفحص أن الصورة من نفس بناء النظام.
+- أوامر إعادة التشغيل غير المدمّرة إلى النظام أو إلى Fastboot، بعد ضغط المستخدم على الزر.
+- معلومات الجهاز والملف تبقى محلياً؛ لا يطلب التطبيق إنترنت ولا يرفع صور الإقلاع.
 
-## ما الذي لا ينفذه؟
+## ما لا ينفذه
 
-هذا الإصدار لا يفتح Bootloader، ولا يفلّش أو يكتب أي قسم، ولا يثبت Magisk، ولا يدّعي أن الروت أصبح مفعلاً. معرفة اسم المنتج أو حالة Bootloader أو وجود ترويسة `ANDROID!` لا تكفي لإثبات توافق ملف boot.img مع إصدار النظام. تركنا عمليات الكتابة خارج هذا الإصدار لتجنب إتلاف الهاتف بملف غير مطابق أو عملية غير مدعومة.
+- لا يفتح Bootloader ولا يتجاوز آلية Xiaomi الرسمية.
+- لا يمسح البيانات ولا يكتب أو يفلّش أي قسم.
+- لا يثبت Magisk ولا يدّعي أن الروت قد تفعّل.
+- لا يستطيع إثبات تطابق صورة boot مع بناء النظام الدقيق من Fastboot وحده.
+- لا يستطيع أخذ نسخة من قسم boot مباشرة على كل إصدارات Fastboot القديمة؛ يجب عدم اعتبار اختيار ملف محلي نسخة احتياطية مأخوذة من الهاتف.
 
-## البناء المجاني من GitHub
+هذه الحدود مقصودة: تفعيل خيار OEM unlocking داخل Android ليس دليلاً على أن Bootloader مفتوح فعلاً، كما أن اسم المنتج وترويسة صورة الإقلاع لا يكفيان لضمان التوافق.
+
+## بناء APK مجاناً
 
 1. افتح تبويب **Actions** في مستودع AppManager.
 2. اختر **Build OTG Pro APK**.
-3. اضغط **Run workflow**.
-4. بعد انتهاء البناء، افتح تشغيل workflow الناجح ونزّل artifact باسم **OTG-Pro-debug-apk**.
-5. استخرج ملف APK من الأرشيف وثبّته على Redmi A3x.
+3. بعد نجاح البناء افتح التشغيل ونزّل artifact باسم **OTG-Pro-debug-apk**.
+4. استخرج APK وثبّته على Redmi A3x.
 
-ملف APK الناتج من Gradle هو:
-`app/build/outputs/apk/debug/app-debug.apk`
+ملف APK:
+`OTG-Pro/app/build/outputs/apk/debug/app-debug.apk`
 
 ## البناء المحلي
 
 المتطلبات: JDK 17 وAndroid SDK Platform 35 وGradle 8.7.
-
-من مجلد المشروع:
 
 ```bash
 gradle assembleDebug
@@ -48,17 +50,14 @@ gradle assembleDebug
 
 ## استكشاف الأخطاء
 
-- إذا لم يظهر أي USB: افحص اتجاه كابل OTG، وتأكد أن Redmi A3x هو المضيف وأن الكابل يدعم البيانات لا الشحن فقط.
-- إذا ظهر USB ولم تظهر واجهة Fastboot: تأكد أن Redmi Go على شاشة Fastboot، ثم أعد التوصيل. قد تختلف واجهة USB حسب الجهاز أو إصدار محمّل الإقلاع.
-- إذا رفض Android الإذن: افصل الكابل وأعد توصيله ثم وافق على نافذة الإذن.
-- لا توفر جميع إصدارات محمّل الإقلاع متغير `unlocked`؛ عند رفضه يعرض التطبيق أن حالة القفل غير معروفة بدلاً من استنتاجها من خيار OEM unlocking في إعدادات Android.
-- نجاح قراءة المتغيرات يعتمد على دعم الهاتف وبروتوكول Fastboot الفعلي؛ لا يعرض التطبيق نجاحاً افتراضياً عند غياب الرد.
+- لا يظهر USB: تحقق من أن Redmi A3x هو المضيف وأن الوصلة تنقل البيانات.
+- يظهر USB ولا تظهر واجهة Fastboot: تحقق من شاشة Fastboot وأعد توصيل الكابل.
+- الإذن مرفوض: افصل الجهاز وأعد وصله ثم امنح الإذن.
+- قيمة المتغير غير متاحة: بعض إصدارات محمّل الإقلاع لا تدعم كل متغيرات Fastboot؛ يعرض التطبيق "غير معروف" بدلاً من التخمين.
 
-## الخصوصية
+## المراجع التقنية
 
-لا يطلب التطبيق اتصالاً بالإنترنت، ولا يرسل بيانات الجهاز إلى خادم. تُجرى القراءة محلياً عبر USB.
-
-
-## Technical reference
-
-- [Android Open Source Project — Fastboot protocol](https://android.googlesource.com/platform/system/core/+/master/fastboot/README.md)
+- [Android USB Host APIs](https://developer.android.com/develop/connectivity/usb/host)
+- [AOSP Fastboot protocol](https://android.googlesource.com/platform/system/core/+/master/fastboot/README.md)
+- [Android boot image header](https://source.android.com/docs/core/architecture/bootloader/boot-image-header)
+- [Redmi Go device tree](https://github.com/Redmi-Go/android_device_xiaomi_tiare)
