@@ -57,3 +57,8 @@ gradle assembleDebug
 ## الخصوصية
 
 لا يطلب التطبيق اتصالاً بالإنترنت، ولا يرسل بيانات الجهاز إلى خادم. تُجرى القراءة محلياً عبر USB.
+
+
+## Technical reference
+
+- [Android Open Source Project — Fastboot protocol](https://android.googlesource.com/platform/system/core/+/master/fastboot/README.md)
