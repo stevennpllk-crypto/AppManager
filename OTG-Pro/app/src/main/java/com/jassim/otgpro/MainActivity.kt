@@ -13,6 +13,10 @@ import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.result.contract.ActivityResultContracts
+import java.security.MessageDigest
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -57,7 +61,12 @@ class MainActivity : ComponentActivity() {
     private val statusState = mutableStateOf("لم يتم فحص اتصال USB بعد.")
     private val detailsState = mutableStateOf("صِل Redmi Go بوضع Fastboot إلى Redmi A3x عبر OTG، ثم ابدأ الفحص.")
     private val busyState = mutableStateOf(false)
+    private val bootImageInfoState = mutableStateOf("لم يتم اختيار ملف بعد.")
     private var receiverRegistered = false
+
+    private val openBootImage = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) inspectBootImage(uri)
+    }
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, incomingIntent: Intent?) {
@@ -128,8 +137,10 @@ class MainActivity : ComponentActivity() {
                             status = statusState.value,
                             details = detailsState.value,
                             isBusy = busyState.value,
+                            bootImageInfo = bootImageInfoState.value,
                             onRefresh = { refreshUsbDevices() },
-                            onProbe = { requestReadOnlyProbe() }
+                            onProbe = { requestReadOnlyProbe() },
+                            onSelectBootImage = { openBootImage.launch(arrayOf("*/*")) }
                         )
                     }
                 }
@@ -211,6 +222,86 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun inspectBootImage(uri: Uri) {
+        bootImageInfoState.value = "جارٍ فحص الملف محلياً وحساب SHA-256..."
+        thread(name = "otg-pro-image-check") {
+            val result = try {
+                var displayName = uri.lastPathSegment ?: "ملف مختار"
+                contentResolver.query(
+                    uri,
+                    arrayOf(OpenableColumns.DISPLAY_NAME),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (nameIndex >= 0) {
+                            displayName = cursor.getString(nameIndex) ?: displayName
+                        }
+                    }
+                }
+
+                val digest = MessageDigest.getInstance("SHA-256")
+                val magic = "ANDROID!".toByteArray(Charset.forName("US-ASCII"))
+                val firstBytes = ByteArray(magic.size)
+                var captured = 0
+                var totalBytes = 0L
+
+                val stream = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("تعذّر فتح الملف المختار.")
+
+                stream.use { input ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        if (count == 0) continue
+
+                        totalBytes += count.toLong()
+                        if (totalBytes > 256L * 1024L * 1024L) {
+                            throw IllegalArgumentException("حجم الملف يتجاوز حد الفحص المحلي البالغ 256 MiB.")
+                        }
+
+                        digest.update(buffer, 0, count)
+                        if (captured < firstBytes.size) {
+                            val copyCount = minOf(count, firstBytes.size - captured)
+                            System.arraycopy(buffer, 0, firstBytes, captured, copyCount)
+                            captured += copyCount
+                        }
+                    }
+                }
+
+                val hasAndroidMagic = captured == magic.size && firstBytes.contentEquals(magic)
+                val sha256 = digest.digest().joinToString("") {
+                    "%02x".format(it.toInt() and 0xff)
+                }
+                val sizeMiB = totalBytes.toDouble() / (1024.0 * 1024.0)
+
+                buildString {
+                    appendLine("اسم الملف: $displayName")
+                    appendLine("الحجم: %.2f MiB".format(sizeMiB))
+                    appendLine("SHA-256: $sha256")
+                    appendLine(
+                        if (hasAndroidMagic) {
+                            "ترويسة ANDROID!: موجودة."
+                        } else {
+                            "ترويسة ANDROID!: غير موجودة؛ الملف ليس صورة boot.img معروفة بهذه الترويسة."
+                        }
+                    )
+                    appendLine()
+                    append("تنبيه: الترويسة والبصمة لا تثبتان توافق الملف مع إصدار Redmi Go. لم يُكتب أي شيء إلى الهاتف.")
+                }
+            } catch (exception: Exception) {
+                "فشل فحص الملف: ${exception.message ?: exception.javaClass.simpleName}"
+            }
+
+            runOnUiThread {
+                bootImageInfoState.value = result
+            }
+        }
+    }
+
     private fun usbDeviceFrom(intent: Intent): UsbDevice? {
         return if (Build.VERSION.SDK_INT >= 33) {
             intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
@@ -235,8 +326,10 @@ private fun OtgProScreen(
     status: String,
     details: String,
     isBusy: Boolean,
+    bootImageInfo: String,
     onRefresh: () -> Unit,
-    onProbe: () -> Unit
+    onProbe: () -> Unit,
+    onSelectBootImage: () -> Unit
 ) {
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         Column(
@@ -308,6 +401,37 @@ private fun OtgProScreen(
                             Text("• $name", color = Color(0xFFE1EAF5), fontSize = 13.sp)
                         }
                     }
+                }
+            }
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF132B45))
+            ) {
+                Column(
+                    modifier = Modifier.padding(17.dp),
+                    verticalArrangement = Arrangement.spacedBy(9.dp)
+                ) {
+                    Text("فحص ملف boot.img", color = Color(0xFF74B7FF), fontWeight = FontWeight.Bold)
+                    Text(
+                        "اختر ملفاً من ذاكرة الهاتف لفحص ترويسة Android وحساب SHA-256 محلياً.",
+                        color = Color(0xFFC3D0E0),
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp
+                    )
+                    OutlinedButton(
+                        onClick = onSelectBootImage,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("اختيار ملف للفحص")
+                    }
+                    Text(
+                        bootImageInfo,
+                        color = Color(0xFFE1EAF5),
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp
+                    )
                 }
             }
 
