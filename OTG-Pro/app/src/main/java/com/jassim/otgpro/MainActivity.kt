@@ -364,6 +364,124 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun canInstallSelectedImage(): Boolean {
+        val device = deviceSnapshotState.value ?: return false
+        val image = bootImageState.value ?: return false
+        val partition = device.bootPartitionSize ?: return false
+        val maxDownload = device.maxDownloadSize ?: return false
+        return device.product.equals("tiare", ignoreCase = true) &&
+            device.unlocked == true &&
+            device.secure == "no" &&
+            device.hasBootSlot != null &&
+            (!device.hasBootSlot || device.currentSlot == "a" || device.currentSlot == "b") &&
+            image.hasAndroidMagic &&
+            image.layoutValid &&
+            image.headerVersion == 0 &&
+            (image.productName.isBlank() || image.productName.equals("tiare", ignoreCase = true)) &&
+            image.sizeBytes > 0L &&
+            image.sizeBytes <= partition &&
+            image.sizeBytes <= maxDownload
+    }
+
+    private fun requestFlashConfirmation() {
+        val image = bootImageState.value
+        val device = deviceSnapshotState.value
+        when {
+            connectedFastbootDevice == null || device == null -> {
+                operationStatusState.value = "افحص اتصال Fastboot أولاً."
+            }
+            image == null -> {
+                operationStatusState.value = "اختر ملف boot.img المعدّل وافحصه أولاً."
+            }
+            !canInstallSelectedImage() -> {
+                operationStatusState.value = buildString {
+                    appendLine("لا يمكن إتاحة التثبيت حالياً.")
+                    if (!device.product.equals("tiare", true)) appendLine("المنتج ليس tiare.")
+                    if (device.unlocked != true) appendLine("حالة Bootloader ليست مفتوحة ومؤكدة.")
+                    if (device.secure != "no") appendLine("حالة secure ليست no مؤكدة.")
+                    if (device.bootPartitionSize == null) appendLine("حجم قسم boot غير معروف.")
+                    if (device.maxDownloadSize == null) appendLine("حد التنزيل الأقصى غير معروف.")
+                    if (!image.layoutValid || image.headerVersion != 0) appendLine("صورة الإقلاع ليست بترويسة v0 سليمة.")
+                    if (image.sizeBytes > (device.bootPartitionSize ?: 0L)) appendLine("الصورة أكبر من قسم boot.")
+                    if (image.sizeBytes > (device.maxDownloadSize ?: 0L)) appendLine("الصورة أكبر من حد Fastboot للتنزيل.")
+                }.trim()
+            }
+            else -> showFlashDialogState.value = true
+        }
+    }
+
+    private fun installPatchedBoot(
+        firmwareBuild: String,
+        backupConfirmed: Boolean,
+        sameBuildConfirmed: Boolean,
+        magiskConfirmed: Boolean,
+        typedPhrase: String
+    ) {
+        val device = connectedFastbootDevice
+        val uri = selectedBootImageUri
+        val image = bootImageState.value
+
+        if (typedPhrase != "FLASH TIARE BOOT" ||
+            !backupConfirmed || !sameBuildConfirmed || !magiskConfirmed ||
+            firmwareBuild.isBlank() || !canInstallSelectedImage() ||
+            device == null || uri == null || image == null
+        ) {
+            operationStatusState.value = "أُلغي التثبيت: لم تكتمل شروط التأكيد أو التوافق."
+            return
+        }
+
+        if (!usbManager.hasPermission(device)) {
+            operationStatusState.value = "إذن USB غير متاح. أعد فحص الجهاز وامنح الإذن."
+            return
+        }
+
+        if (busyState.value) return
+        busyState.value = true
+        operationStatusState.value = "جارٍ إعادة التحقق من الجهاز ثم إرسال صورة الإقلاع..."
+
+        thread(name = "otg-pro-flash-boot") {
+            val result = FastbootOperations.flashPatchedBoot(
+                usbManager,
+                device,
+                contentResolver,
+                uri,
+                image
+            )
+            runOnUiThread {
+                busyState.value = false
+                operationStatusState.value = result
+                if (result.startsWith("نجح")) {
+                    statusState.value = "اكتمل إرسال صورة boot إلى الجهاز."
+                } else {
+                    statusState.value = "لم يكتمل تثبيت صورة boot."
+                }
+            }
+        }
+    }
+
+    private fun rebootTarget(intoBootloader: Boolean) {
+        val device = connectedFastbootDevice
+        if (device == null || !usbManager.hasPermission(device)) {
+            operationStatusState.value = "لا يوجد اتصال Fastboot مصرح به. أعد الفحص أولاً."
+            return
+        }
+        if (busyState.value) return
+        busyState.value = true
+        operationStatusState.value = if (intoBootloader) {
+            "جارٍ إرسال أمر إعادة التشغيل إلى Fastboot..."
+        } else {
+            "جارٍ إرسال أمر إعادة التشغيل إلى النظام..."
+        }
+
+        thread(name = "otg-pro-reboot") {
+            val result = FastbootOperations.reboot(usbManager, device, intoBootloader)
+            runOnUiThread {
+                busyState.value = false
+                operationStatusState.value = result
+            }
+        }
+    }
+
     private fun usbDeviceFrom(intent: Intent): UsbDevice? {
         return if (Build.VERSION.SDK_INT >= 33) {
             intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
