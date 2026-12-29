@@ -4,8 +4,16 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - "OTG-Pro/**"
+      - "OTG-Pro/app/src/**"
+      - "OTG-Pro/app/build.gradle.kts"
+      - "OTG-Pro/build.gradle.kts"
+      - "OTG-Pro/settings.gradle.kts"
+      - "OTG-Pro/gradle.properties"
       - ".github/workflows/otg-pro-build.yml"
+
+concurrency:
+  group: otg-pro-apk
+  cancel-in-progress: true
 
 permissions:
   contents: read
