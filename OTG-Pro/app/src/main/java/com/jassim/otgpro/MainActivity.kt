@@ -60,8 +60,9 @@ class MainActivity : ComponentActivity() {
     private var receiverRegistered = false
 
     private val usbReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            when (intent?.action) {
+        override fun onReceive(context: Context?, incomingIntent: Intent?) {
+            val intent = incomingIntent ?: return
+            when (intent.action) {
                 USB_PERMISSION_ACTION -> {
                     val device = usbDeviceFrom(intent)
                     if (device == null) {
