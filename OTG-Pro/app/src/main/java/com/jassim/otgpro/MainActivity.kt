@@ -160,17 +160,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestReadOnlyProbe() {
-        val device = devicesState.value.firstOrNull()
+        val device = devicesState.value.firstOrNull { FastbootUsb.locate(it) != null }
         if (device == null) {
-            refreshUsbDevices()
-            statusState.value = "لا يوجد جهاز USB لفحصه."
-            return
-        }
-
-        if (FastbootUsb.locate(device) == null) {
-            statusState.value = "ظهر جهاز USB، لكن واجهة Fastboot لم تُكتشف."
-            detailsState.value = usbDeviceLabel(device) +
-                "\nقد يكون الكابل للشحن فقط، أو أن الهاتف ليس في وضع Fastboot، أو أن واجهة USB غير متوافقة."
+            val visibleDevices = devicesState.value
+            statusState.value = if (visibleDevices.isEmpty()) {
+                "لم يتم العثور على جهاز USB."
+            } else {
+                "تم اكتشاف USB لكن واجهة Fastboot لم تُكتشف."
+            }
+            detailsState.value = if (visibleDevices.isEmpty()) {
+                "تحقق من أن Redmi A3x يعمل كمضيف OTG، وأن Redmi Go في شاشة Fastboot، وأن الكابل يدعم نقل البيانات."
+            } else {
+                visibleDevices.joinToString("\n") { usbDeviceLabel(it) } +
+                    "\n\nلم يُعثر على واجهة Fastboot المطابقة. تحقق من وضع الهاتف والكابل."
+            }
             return
         }
 
@@ -415,6 +418,8 @@ private object FastbootReader {
 
             val product = query(connection, endpoints, "product")
             val version = query(connection, endpoints, "version")
+            val bootloaderVersion = query(connection, endpoints, "version-bootloader")
+            val userspace = query(connection, endpoints, "is-userspace")
             val unlocked = query(connection, endpoints, "unlocked")
             val secure = query(connection, endpoints, "secure")
 
@@ -427,7 +432,9 @@ private object FastbootReader {
 
             val summary = buildString {
                 appendLine("هوية المنتج (product): $product")
-                appendLine("إصدار Fastboot: $version")
+                appendLine("إصدار بروتوكول Fastboot: $version")
+                appendLine("إصدار Bootloader: $bootloaderVersion")
+                appendLine("وضع Fastboot userspace: $userspace")
                 appendLine("حالة Bootloader: $bootloaderState")
                 appendLine("قيمة secure: $secure")
                 appendLine()
@@ -476,9 +483,9 @@ private object FastbootReader {
 
         if (written != command.size) return "لا توجد استجابة"
 
-        val response = StringBuilder()
-        for (attempt in 0 until 8) {
-            val buffer = ByteArray(512)
+        val informational = StringBuilder()
+        for (attempt in 0 until 12) {
+            val buffer = ByteArray(256)
             val count = connection.bulkTransfer(
                 endpoints.input,
                 buffer,
@@ -487,26 +494,55 @@ private object FastbootReader {
             )
             if (count <= 0) break
 
-            response.append(
-                String(buffer, 0, count, Charset.forName("US-ASCII"))
-                    .trimEnd('\u0000', '\r', '\n')
-            )
+            val packet = String(buffer, 0, count, Charset.forName("US-ASCII"))
+                .trimEnd('\u0000', '\r', '\n')
+            if (packet.length < 4) {
+                if (packet.isNotBlank()) informational.append(packet)
+                continue
+            }
 
-            val current = response.toString()
-            if (current.contains("OKAY") || current.contains("FAIL")) break
+            val code = packet.substring(0, 4)
+            val payload = packet.substring(4).trim()
+
+            when (code) {
+                "INFO" -> {
+                    if (payload.isNotBlank()) {
+                        if (informational.isNotEmpty()) informational.append(" | ")
+                        informational.append(payload)
+                    }
+                }
+                "TEXT" -> {
+                    if (payload.isNotBlank()) {
+                        if (informational.isNotEmpty()) informational.append(" | ")
+                        informational.append(payload)
+                    }
+                }
+                "FAIL" -> {
+                    val reason = payload.ifBlank { "رفض محمّل الإقلاع الطلب" }
+                    return "غير مدعوم أو مرفوض: $reason"
+                }
+                "OKAY" -> {
+                    return payload.ifBlank {
+                        if (informational.isNotEmpty()) {
+                            "رد فارغ بعد رسائل: $informational"
+                        } else {
+                            "رد OKAY بلا قيمة"
+                        }
+                    }
+                }
+                "DATA" -> {
+                    return "رد DATA غير متوقع في أمر قراءة؛ أُوقف الفحص دون نقل بيانات"
+                }
+                else -> {
+                    return "رد Fastboot غير معروف: $packet"
+                }
+            }
         }
 
-        val text = response.toString()
-        val okayIndex = text.indexOf("OKAY")
-        if (okayIndex >= 0) {
-            return text.substring(okayIndex + 4).trim().ifBlank { "نعم" }
+        return if (informational.isNotEmpty()) {
+            "انتهت مهلة الرد بعد رسائل: $informational"
+        } else {
+            "لا توجد استجابة صالحة من محمّل الإقلاع"
         }
-
-        val failIndex = text.indexOf("FAIL")
-        if (failIndex >= 0) {
-            return "غير مدعوم: " + text.substring(failIndex + 4).trim().ifBlank { variable }
-        }
-
-        return if (text.isBlank()) "لا توجد استجابة" else text.trim()
     }
 }
