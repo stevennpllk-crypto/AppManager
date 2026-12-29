@@ -548,10 +548,20 @@ private object FastbootReader {
             val secure = query(connection, endpoints, "secure")
 
             val isTiare = product.equals("tiare", ignoreCase = true)
-            val bootloaderState = when (unlocked.lowercase()) {
-                "yes", "true", "1" -> "مفتوح حسب رد الجهاز"
-                "no", "false", "0" -> "مغلق حسب رد الجهاز"
-                else -> "غير معروف؛ لم يقدم الجهاز قيمة مؤكدة"
+            val oemDeviceInfo = if (isTiare && parseBooleanState(unlocked) == null) {
+                runCommand(connection, endpoints, "oem device-info")
+            } else {
+                ""
+            }
+            val unlockedFromOem = Regex(
+                "(?i)device\\s+unlocked\\s*:\\s*(true|false)"
+            ).find(oemDeviceInfo)?.groupValues?.getOrNull(1)
+            val unlockedState = parseBooleanState(unlocked)
+                ?: unlockedFromOem?.let { it.equals("true", ignoreCase = true) }
+            val bootloaderState = when (unlockedState) {
+                true -> "مفتوح حسب رد محمّل الإقلاع"
+                false -> "مغلق حسب رد محمّل الإقلاع"
+                null -> "غير معروف؛ لم يقدم الجهاز قيمة مؤكدة"
             }
 
             val summary = buildString {
@@ -560,6 +570,9 @@ private object FastbootReader {
                 appendLine("إصدار Bootloader: $bootloaderVersion")
                 appendLine("وضع Fastboot userspace: $userspace")
                 appendLine("حالة Bootloader: $bootloaderState")
+                if (oemDeviceInfo.isNotBlank()) {
+                    appendLine("استجابة OEM device-info: $oemDeviceInfo")
+                }
                 appendLine("قيمة secure: $secure")
                 appendLine()
                 appendLine(
@@ -592,12 +605,26 @@ private object FastbootReader {
         }
     }
 
+    private fun parseBooleanState(value: String): Boolean? {
+        return when (value.trim().lowercase()) {
+            "yes", "true", "1" -> true
+            "no", "false", "0" -> false
+            else -> null
+        }
+    }
+
     private fun query(
         connection: UsbDeviceConnection,
         endpoints: FastbootEndpoints,
         variable: String
+    ): String = runCommand(connection, endpoints, "getvar:$variable")
+
+    private fun runCommand(
+        connection: UsbDeviceConnection,
+        endpoints: FastbootEndpoints,
+        commandText: String
     ): String {
-        val command = "getvar:$variable".toByteArray(Charset.forName("US-ASCII"))
+        val command = commandText.toByteArray(Charset.forName("US-ASCII"))
         val written = connection.bulkTransfer(
             endpoints.output,
             command,
@@ -629,13 +656,7 @@ private object FastbootReader {
             val payload = packet.substring(4).trim()
 
             when (code) {
-                "INFO" -> {
-                    if (payload.isNotBlank()) {
-                        if (informational.isNotEmpty()) informational.append(" | ")
-                        informational.append(payload)
-                    }
-                }
-                "TEXT" -> {
+                "INFO", "TEXT" -> {
                     if (payload.isNotBlank()) {
                         if (informational.isNotEmpty()) informational.append(" | ")
                         informational.append(payload)
@@ -646,12 +667,12 @@ private object FastbootReader {
                     return "غير مدعوم أو مرفوض: $reason"
                 }
                 "OKAY" -> {
-                    return payload.ifBlank {
-                        if (informational.isNotEmpty()) {
-                            "رد فارغ بعد رسائل: $informational"
-                        } else {
-                            "رد OKAY بلا قيمة"
-                        }
+                    return when {
+                        payload.isNotBlank() && informational.isNotEmpty() ->
+                            "$informational | $payload"
+                        payload.isNotBlank() -> payload
+                        informational.isNotEmpty() -> informational.toString()
+                        else -> "رد OKAY بلا قيمة"
                     }
                 }
                 "DATA" -> {
