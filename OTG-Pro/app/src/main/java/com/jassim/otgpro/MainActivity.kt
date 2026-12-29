@@ -702,6 +702,45 @@ private object FastbootUsb {
     }
 }
 
+private object FastbootControl {
+    fun reboot(
+        manager: UsbManager,
+        device: UsbDevice,
+        intoBootloader: Boolean
+    ): String {
+        val endpoints = FastbootUsb.locate(device)
+            ?: return "واجهة Fastboot غير متاحة."
+
+        val connection = manager.openDevice(device)
+            ?: return "تعذّر فتح اتصال USB."
+
+        try {
+            if (!connection.claimInterface(endpoints.usbInterface, true)) {
+                return "تعذّر حجز واجهة Fastboot."
+            }
+
+            val command = if (intoBootloader) "reboot-bootloader" else "reboot"
+            val reply = FastbootReader.runCommand(connection, endpoints, command)
+            return if (reply.startsWith("غير مدعوم أو مرفوض")) {
+                "رفض الجهاز أمر إعادة التشغيل: $reply"
+            } else if (reply.startsWith("لا توجد استجابة")) {
+                "أُرسل الأمر لكن لم تصل استجابة تأكيد؛ تحقق من شاشة Redmi Go."
+            } else {
+                "أُرسل أمر ${if (intoBootloader) "reboot-bootloader" else "reboot"} بنجاح. رد الجهاز: $reply"
+            }
+        } catch (exception: Exception) {
+            return "تعذر تنفيذ إعادة التشغيل: ${exception.message ?: exception.javaClass.simpleName}"
+        } finally {
+            try {
+                connection.releaseInterface(endpoints.usbInterface)
+            } catch (_: Exception) {
+                // Ignore cleanup failures.
+            }
+            connection.close()
+        }
+    }
+}
+
 private object BootImageAnalyzer {
     fun analyze(prefix: ByteArray, prefixCount: Int, totalBytes: Long): BootHeaderReport? {
         if (prefixCount < 48 || totalBytes < 2048L) return null
