@@ -17,6 +17,8 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.result.contract.ActivityResultContracts
 import java.security.MessageDigest
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -62,6 +64,13 @@ class MainActivity : ComponentActivity() {
     private val detailsState = mutableStateOf("صِل Redmi Go بوضع Fastboot إلى Redmi A3x عبر OTG، ثم ابدأ الفحص.")
     private val busyState = mutableStateOf(false)
     private val bootImageInfoState = mutableStateOf("لم يتم اختيار ملف بعد.")
+    private val bootImageState = mutableStateOf<BootImageInfo?>(null)
+    private val deviceSnapshotState = mutableStateOf<FastbootDeviceSnapshot?>(null)
+    private val operationStatusState = mutableStateOf("لا توجد عملية تنفيذ حالياً.")
+    private val showFlashDialogState = mutableStateOf(false)
+    private val showRebootDialogState = mutableStateOf(false)
+    private var selectedBootImageUri: Uri? = null
+    private var connectedFastbootDevice: UsbDevice? = null
     private var receiverRegistered = false
 
     private val openBootImage = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -138,9 +147,26 @@ class MainActivity : ComponentActivity() {
                             details = detailsState.value,
                             isBusy = busyState.value,
                             bootImageInfo = bootImageInfoState.value,
+                            deviceInfo = deviceSnapshotState.value,
+                            operationStatus = operationStatusState.value,
+                            canFlash = canInstallSelectedImage(),
+                            showFlashDialog = showFlashDialogState.value,
+                            showRebootDialog = showRebootDialogState.value,
                             onRefresh = { refreshUsbDevices() },
                             onProbe = { requestReadOnlyProbe() },
-                            onSelectBootImage = { openBootImage.launch(arrayOf("*/*")) }
+                            onSelectBootImage = { openBootImage.launch(arrayOf("application/octet-stream", "image/*", "*/*")) },
+                            onFlashRequest = { requestFlashConfirmation() },
+                            onFlashCancel = { showFlashDialogState.value = false },
+                            onFlashConfirm = { build, backup, sameBuild, patched, phrase ->
+                                showFlashDialogState.value = false
+                                installPatchedBoot(build, backup, sameBuild, patched, phrase)
+                            },
+                            onRebootRequest = { showRebootDialogState.value = true },
+                            onRebootCancel = { showRebootDialogState.value = false },
+                            onRebootConfirm = { intoBootloader ->
+                                showRebootDialogState.value = false
+                                rebootTarget(intoBootloader)
+                            }
                         )
                     }
                 }
@@ -218,6 +244,8 @@ class MainActivity : ComponentActivity() {
                 busyState.value = false
                 statusState.value = result.status
                 detailsState.value = result.details
+                deviceSnapshotState.value = result.snapshot
+                connectedFastbootDevice = device
             }
         }
     }
@@ -226,6 +254,15 @@ class MainActivity : ComponentActivity() {
         bootImageInfoState.value = "جارٍ فحص الملف محلياً وحساب SHA-256..."
         thread(name = "otg-pro-image-check") {
             val result = try {
+                selectedBootImageUri = uri
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        uri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (_: SecurityException) {
+                    // Some document providers do not support persistable grants.
+                }
                 var displayName = uri.lastPathSegment ?: "ملف مختار"
                 contentResolver.query(
                     uri,
@@ -244,7 +281,7 @@ class MainActivity : ComponentActivity() {
 
                 val digest = MessageDigest.getInstance("SHA-256")
                 val magic = "ANDROID!".toByteArray(Charset.forName("US-ASCII"))
-                val firstBytes = ByteArray(magic.size)
+                val firstBytes = ByteArray(4096)
                 var captured = 0
                 var totalBytes = 0L
 
@@ -272,25 +309,45 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                val hasAndroidMagic = captured == magic.size && firstBytes.contentEquals(magic)
+                val hasAndroidMagic = captured >= magic.size &&
+                    firstBytes.copyOfRange(0, magic.size).contentEquals(magic)
+                val parsedHeader = if (hasAndroidMagic) {
+                    BootImageAnalyzer.analyze(firstBytes, captured, totalBytes)
+                } else null
                 val sha256 = digest.digest().joinToString("") {
                     "%02x".format(it.toInt() and 0xff)
                 }
                 val sizeMiB = totalBytes.toDouble() / (1024.0 * 1024.0)
 
+                val headerSummary = parsedHeader?.let { header ->
+                    buildString {
+                        appendLine("إصدار الترويسة: v${header.version}")
+                        appendLine("حجم الصفحة: ${header.pageSize} bytes")
+                        appendLine("Kernel: ${header.kernelSize} bytes")
+                        appendLine("Ramdisk: ${header.ramdiskSize} bytes")
+                        appendLine("Second stage: ${header.secondSize} bytes")
+                        if (header.productName.isNotBlank()) appendLine("اسم المنتج: ${header.productName}")
+                        append("تخطيط الصورة: ${if (header.layoutValid) "سليم مبدئياً" else "غير صالح أو غير مكتمل"}")
+                    }
+                } ?: "تعذّر تحليل بنية صورة الإقلاع."
+
+                bootImageState.value = parsedHeader?.let { header ->
+                    BootImageInfo(
+                        displayName, totalBytes, sha256, hasAndroidMagic,
+                        header.version, header.pageSize, header.kernelSize,
+                        header.ramdiskSize, header.secondSize, header.productName,
+                        header.layoutValid
+                    )
+                }
+
                 buildString {
                     appendLine("اسم الملف: $displayName")
                     appendLine("الحجم: %.2f MiB".format(sizeMiB))
                     appendLine("SHA-256: $sha256")
-                    appendLine(
-                        if (hasAndroidMagic) {
-                            "ترويسة ANDROID!: موجودة."
-                        } else {
-                            "ترويسة ANDROID!: غير موجودة؛ الملف ليس صورة boot.img معروفة بهذه الترويسة."
-                        }
-                    )
+                    appendLine(if (hasAndroidMagic) "ترويسة ANDROID!: موجودة." else "ترويسة ANDROID!: غير موجودة.")
+                    appendLine(headerSummary)
                     appendLine()
-                    append("تنبيه: الترويسة والبصمة لا تثبتان توافق الملف مع إصدار Redmi Go. لم يُكتب أي شيء إلى الهاتف.")
+                    append("فحص البنية لا يثبت أن الملف مطابق للبرنامج الثابت أو أنه معدّل بـ Magisk.")
                 }
             } catch (exception: Exception) {
                 "فشل فحص الملف: ${exception.message ?: exception.javaClass.simpleName}"
@@ -298,6 +355,11 @@ class MainActivity : ComponentActivity() {
 
             runOnUiThread {
                 bootImageInfoState.value = result
+                operationStatusState.value = if (bootImageState.value?.layoutValid == true) {
+                    "اكتمل تحليل صورة الإقلاع."
+                } else {
+                    "ملف الإقلاع غير صالح أو لم يكتمل تحليله."
+                }
             }
         }
     }
