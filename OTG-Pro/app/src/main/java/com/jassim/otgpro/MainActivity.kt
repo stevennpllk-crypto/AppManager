@@ -1,0 +1,511 @@
+package com.jassim.otgpro
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbEndpoint
+import android.hardware.usb.UsbInterface
+import android.hardware.usb.UsbManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import java.nio.charset.Charset
+import kotlin.concurrent.thread
+
+private const val USB_PERMISSION_ACTION = "com.jassim.otgpro.USB_PERMISSION"
+
+class MainActivity : ComponentActivity() {
+    private val usbManager by lazy { getSystemService(Context.USB_SERVICE) as UsbManager }
+    private val devicesState = mutableStateOf<List<UsbDevice>>(emptyList())
+    private val statusState = mutableStateOf("لم يتم فحص اتصال USB بعد.")
+    private val detailsState = mutableStateOf("صِل Redmi Go بوضع Fastboot إلى Redmi A3x عبر OTG، ثم ابدأ الفحص.")
+    private val busyState = mutableStateOf(false)
+    private var receiverRegistered = false
+
+    private val usbReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                USB_PERMISSION_ACTION -> {
+                    val device = usbDeviceFrom(intent)
+                    if (device == null) {
+                        statusState.value = "تعذّر تحديد جهاز USB."
+                        return
+                    }
+                    if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
+                        performReadOnlyProbe(device)
+                    } else {
+                        statusState.value = "لم تمنح إذن USB."
+                        detailsState.value = "اسمح للتطبيق بالوصول إلى جهاز USB حتى يتمكن من قراءة معلومات Fastboot فقط."
+                    }
+                }
+
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    refreshUsbDevices()
+                    statusState.value = "تم توصيل جهاز USB."
+                }
+
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    refreshUsbDevices()
+                    statusState.value = "تم فصل جهاز USB."
+                    detailsState.value = "أعد توصيل Redmi Go عبر OTG عند الحاجة."
+                }
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val filter = IntentFilter().apply {
+            addAction(USB_PERMISSION_ACTION)
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(usbReceiver, filter)
+        }
+        receiverRegistered = true
+        refreshUsbDevices()
+
+        setContent {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                MaterialTheme(
+                    colorScheme = darkColorScheme(
+                        primary = Color(0xFF69A7FF),
+                        secondary = Color(0xFF52D6C5),
+                        background = Color(0xFF071426),
+                        surface = Color(0xFF10233C)
+                    )
+                ) {
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        color = Color(0xFF071426)
+                    ) {
+                        OtgProScreen(
+                            deviceNames = devicesState.value.map { usbDeviceLabel(it) },
+                            status = statusState.value,
+                            details = detailsState.value,
+                            isBusy = busyState.value,
+                            onRefresh = { refreshUsbDevices() },
+                            onProbe = { requestReadOnlyProbe() }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        if (receiverRegistered) {
+            try {
+                unregisterReceiver(usbReceiver)
+            } catch (_: IllegalArgumentException) {
+                // Receiver was already unregistered by the system.
+            }
+        }
+        super.onDestroy()
+    }
+
+    private fun refreshUsbDevices() {
+        devicesState.value = usbManager.deviceList.values.toList()
+        if (devicesState.value.isEmpty()) {
+            statusState.value = "لم يتم العثور على جهاز USB."
+            detailsState.value = "تحقق من أن Redmi A3x يعمل كمضيف OTG، وأن Redmi Go في شاشة Fastboot، وأن الكابل يدعم نقل البيانات."
+        } else {
+            statusState.value = "تم العثور على ${devicesState.value.size} جهاز USB."
+            detailsState.value = devicesState.value.joinToString("\n") { usbDeviceLabel(it) }
+        }
+    }
+
+    private fun requestReadOnlyProbe() {
+        val device = devicesState.value.firstOrNull()
+        if (device == null) {
+            refreshUsbDevices()
+            statusState.value = "لا يوجد جهاز USB لفحصه."
+            return
+        }
+
+        if (FastbootUsb.locate(device) == null) {
+            statusState.value = "ظهر جهاز USB، لكن واجهة Fastboot لم تُكتشف."
+            detailsState.value = usbDeviceLabel(device) +
+                "\nقد يكون الكابل للشحن فقط، أو أن الهاتف ليس في وضع Fastboot، أو أن واجهة USB غير متوافقة."
+            return
+        }
+
+        if (usbManager.hasPermission(device)) {
+            performReadOnlyProbe(device)
+            return
+        }
+
+        statusState.value = "بانتظار إذن USB من Android."
+        val intent = Intent(USB_PERMISSION_ACTION).setPackage(packageName)
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
+            if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+        val pendingIntent = PendingIntent.getBroadcast(
+            this,
+            device.deviceId,
+            intent,
+            flags
+        )
+        usbManager.requestPermission(device, pendingIntent)
+    }
+
+    private fun performReadOnlyProbe(device: UsbDevice) {
+        if (busyState.value) return
+        busyState.value = true
+        statusState.value = "جارٍ قراءة متغيرات Fastboot..."
+        detailsState.value = "هذه عملية قراءة فقط. لن يتم فتح محمّل الإقلاع أو كتابة أي قسم."
+
+        thread(name = "otg-pro-read-only") {
+            val result = FastbootReader.readDevice(usbManager, device)
+            runOnUiThread {
+                busyState.value = false
+                statusState.value = result.status
+                detailsState.value = result.details
+            }
+        }
+    }
+
+    private fun usbDeviceFrom(intent: Intent): UsbDevice? {
+        return if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+        }
+    }
+
+    private fun usbDeviceLabel(device: UsbDevice): String {
+        val maker = device.manufacturerName?.takeIf { it.isNotBlank() }
+        val product = device.productName?.takeIf { it.isNotBlank() }
+        val name = listOfNotNull(maker, product).joinToString(" ")
+            .ifBlank { "جهاز USB" }
+        return "$name — VID ${device.vendorId.toString(16)} / PID ${device.productId.toString(16)}"
+    }
+}
+
+@androidx.compose.runtime.Composable
+private fun OtgProScreen(
+    deviceNames: List<String>,
+    status: String,
+    details: String,
+    isBusy: Boolean,
+    onRefresh: () -> Unit,
+    onProbe: () -> Unit
+) {
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF071426))
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 22.dp),
+            verticalArrangement = Arrangement.spacedBy(15.dp)
+        ) {
+            Text(
+                text = "OTG pro",
+                color = Color.White,
+                fontSize = 30.sp,
+                fontWeight = FontWeight.ExtraBold
+            )
+            Text(
+                text = "أداة فحص Redmi Go من هاتف Redmi A3x",
+                color = Color(0xFFB5C7DD),
+                fontSize = 14.sp
+            )
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF10233C))
+            ) {
+                Column(
+                    modifier = Modifier.padding(17.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("حالة اتصال OTG", color = Color(0xFF74B7FF), fontWeight = FontWeight.Bold)
+                    Text(status, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    Text(details, color = Color(0xFFC3D0E0), fontSize = 13.sp, lineHeight = 20.sp)
+
+                    Spacer(Modifier.height(2.dp))
+                    OutlinedButton(
+                        onClick = onRefresh,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isBusy
+                    ) {
+                        Text("إعادة فحص USB")
+                    }
+                    Button(
+                        onClick = onProbe,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isBusy,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2869C7))
+                    ) {
+                        Text(if (isBusy) "جارٍ الفحص..." else "قراءة معلومات Fastboot")
+                    }
+                }
+            }
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF10233C))
+            ) {
+                Column(
+                    modifier = Modifier.padding(17.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("أجهزة USB المكتشفة", color = Color(0xFF74B7FF), fontWeight = FontWeight.Bold)
+                    if (deviceNames.isEmpty()) {
+                        Text("لا توجد أجهزة ظاهرة حالياً.", color = Color(0xFFC3D0E0))
+                    } else {
+                        deviceNames.forEach { name ->
+                            Text("• $name", color = Color(0xFFE1EAF5), fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF162D3D))
+            ) {
+                Column(
+                    modifier = Modifier.padding(17.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("حالة الروت", color = Color(0xFF62D9C4), fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            "فحص فقط",
+                            color = Color(0xFF62D9C4),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Text(
+                        "هذا الإصدار لا يفتح Bootloader ولا يكتب boot.img ولا يفلّش أقسام الهاتف.",
+                        color = Color(0xFFD0DCE6),
+                        fontSize = 13.sp,
+                        lineHeight = 20.sp
+                    )
+                }
+            }
+
+            Text(
+                "الجهاز المستهدف: Redmi Go (tiare) — Android 8.1",
+                color = Color(0xFF90A8C4),
+                fontSize = 12.sp
+            )
+            Text(
+                "تنبيه: ظهور USB لا يعني نجاح Fastboot، وقراءة معلومات الجهاز لا تعني أن الروت أصبح مفعّلاً.",
+                color = Color(0xFFFFD28A),
+                fontSize = 12.sp,
+                lineHeight = 18.sp
+            )
+        }
+    }
+}
+
+private data class FastbootEndpoints(
+    val usbInterface: UsbInterface,
+    val input: UsbEndpoint,
+    val output: UsbEndpoint
+)
+
+private data class FastbootReadResult(
+    val status: String,
+    val details: String
+)
+
+private object FastbootUsb {
+    fun locate(device: UsbDevice): FastbootEndpoints? {
+        for (index in 0 until device.interfaceCount) {
+            val usbInterface = device.getInterface(index)
+            val isFastbootClass = usbInterface.interfaceClass == 0xFF &&
+                usbInterface.interfaceSubclass == 0x42 &&
+                usbInterface.interfaceProtocol == 0x03
+
+            if (!isFastbootClass) continue
+
+            var input: UsbEndpoint? = null
+            var output: UsbEndpoint? = null
+
+            for (endpointIndex in 0 until usbInterface.endpointCount) {
+                val endpoint = usbInterface.getEndpoint(endpointIndex)
+                if (endpoint.type != UsbConstants.USB_ENDPOINT_XFER_BULK) continue
+
+                if (endpoint.direction == UsbConstants.USB_DIR_IN) input = endpoint
+                if (endpoint.direction == UsbConstants.USB_DIR_OUT) output = endpoint
+            }
+
+            if (input != null && output != null) {
+                return FastbootEndpoints(usbInterface, input, output)
+            }
+        }
+        return null
+    }
+}
+
+private object FastbootReader {
+    fun readDevice(manager: UsbManager, device: UsbDevice): FastbootReadResult {
+        val endpoints = FastbootUsb.locate(device)
+            ?: return FastbootReadResult(
+                "لم يتم العثور على واجهة Fastboot.",
+                "الجهاز: VID ${device.vendorId} / PID ${device.productId}"
+            )
+
+        val connection = manager.openDevice(device)
+            ?: return FastbootReadResult(
+                "تعذّر فتح اتصال USB.",
+                "تأكد من منح إذن USB، ومن ثبات وصلة OTG."
+            )
+
+        try {
+            if (!connection.claimInterface(endpoints.usbInterface, true)) {
+                return FastbootReadResult(
+                    "تعذّر حجز واجهة Fastboot.",
+                    "قد تستخدم خدمة أخرى واجهة USB أو قد يمنع النظام الوصول إليها."
+                )
+            }
+
+            val product = query(connection, endpoints, "product")
+            val version = query(connection, endpoints, "version")
+            val unlocked = query(connection, endpoints, "unlocked")
+            val secure = query(connection, endpoints, "secure")
+
+            val isTiare = product.equals("tiare", ignoreCase = true)
+            val bootloaderState = when (unlocked.lowercase()) {
+                "yes", "true", "1" -> "مفتوح حسب رد الجهاز"
+                "no", "false", "0" -> "مغلق حسب رد الجهاز"
+                else -> "غير معروف؛ لم يقدم الجهاز قيمة مؤكدة"
+            }
+
+            val summary = buildString {
+                appendLine("هوية المنتج (product): $product")
+                appendLine("إصدار Fastboot: $version")
+                appendLine("حالة Bootloader: $bootloaderState")
+                appendLine("قيمة secure: $secure")
+                appendLine()
+                appendLine(
+                    if (isTiare) {
+                        "تطابق اسم المنتج مع tiare: نعم."
+                    } else {
+                        "لم يمكن تأكيد أن المنتج هو tiare؛ لا تفترض توافق أي ملف boot."
+                    }
+                )
+                appendLine("نتيجة الفحص لا تثبت توافق صورة إقلاع ولا تفعّل الروت.")
+                append("كل الأوامر المنفذة هنا هي getvar للقراءة فقط.")
+            }
+
+            return FastbootReadResult(
+                "اكتمل فحص Fastboot للقراءة فقط.",
+                summary
+            )
+        } catch (exception: Exception) {
+            return FastbootReadResult(
+                "حدث خطأ أثناء قراءة Fastboot.",
+                exception.message ?: exception.javaClass.simpleName
+            )
+        } finally {
+            try {
+                connection.releaseInterface(endpoints.usbInterface)
+            } catch (_: Exception) {
+                // Ignore release errors during cleanup.
+            }
+            connection.close()
+        }
+    }
+
+    private fun query(
+        connection: UsbDeviceConnection,
+        endpoints: FastbootEndpoints,
+        variable: String
+    ): String {
+        val command = "getvar:$variable".toByteArray(Charset.forName("US-ASCII"))
+        val written = connection.bulkTransfer(
+            endpoints.output,
+            command,
+            command.size,
+            3000
+        )
+
+        if (written != command.size) return "لا توجد استجابة"
+
+        val response = StringBuilder()
+        for (attempt in 0 until 8) {
+            val buffer = ByteArray(512)
+            val count = connection.bulkTransfer(
+                endpoints.input,
+                buffer,
+                buffer.size,
+                2500
+            )
+            if (count <= 0) break
+
+            response.append(
+                String(buffer, 0, count, Charset.forName("US-ASCII"))
+                    .trimEnd('\u0000', '\r', '\n')
+            )
+
+            val current = response.toString()
+            if (current.contains("OKAY") || current.contains("FAIL")) break
+        }
+
+        val text = response.toString()
+        val okayIndex = text.indexOf("OKAY")
+        if (okayIndex >= 0) {
+            return text.substring(okayIndex + 4).trim().ifBlank { "نعم" }
+        }
+
+        val failIndex = text.indexOf("FAIL")
+        if (failIndex >= 0) {
+            return "غير مدعوم: " + text.substring(failIndex + 4).trim().ifBlank { variable }
+        }
+
+        return if (text.isBlank()) "لا توجد استجابة" else text.trim()
+    }
+}
