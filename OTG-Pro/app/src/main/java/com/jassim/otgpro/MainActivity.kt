@@ -397,9 +397,13 @@ private fun OtgProScreen(
     details: String,
     isBusy: Boolean,
     bootImageInfo: String,
+    deviceInfo: FastbootDeviceSnapshot?,
+    operationStatus: String,
     onRefresh: () -> Unit,
     onProbe: () -> Unit,
-    onSelectBootImage: () -> Unit
+    onSelectBootImage: () -> Unit,
+    onRebootToSystem: () -> Unit,
+    onRebootToBootloader: () -> Unit
 ) {
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
         Column(
@@ -477,6 +481,42 @@ private fun OtgProScreen(
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF10233C))
+            ) {
+                Column(
+                    modifier = Modifier.padding(17.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("معلومات Bootloader", color = Color(0xFF74B7FF), fontWeight = FontWeight.Bold)
+                    if (deviceInfo == null) {
+                        Text("لم تُقرأ معلومات الجهاز بعد.", color = Color(0xFFC3D0E0), fontSize = 13.sp)
+                    } else {
+                        Text("المنتج: ${deviceInfo.product}", color = Color.White, fontSize = 13.sp)
+                        Text(
+                            "حالة القفل: ${when (deviceInfo.unlocked) { true -> "مفتوح"; false -> "مغلق"; null -> "غير معروفة" }}",
+                            color = Color(0xFFE1EAF5), fontSize = 13.sp
+                        )
+                        Text("Secure: ${deviceInfo.secure}", color = Color(0xFFE1EAF5), fontSize = 13.sp)
+                        Text(
+                            "حجم قسم boot: ${deviceInfo.bootPartitionSize?.let { "%.2f MiB".format(it / (1024.0 * 1024.0)) } ?: "غير متاح"}",
+                            color = Color(0xFFE1EAF5), fontSize = 13.sp
+                        )
+                        Text(
+                            "حد تنزيل Fastboot: ${deviceInfo.maxDownloadSize?.let { "%.2f MiB".format(it / (1024.0 * 1024.0)) } ?: "غير متاح"}",
+                            color = Color(0xFFE1EAF5), fontSize = 13.sp
+                        )
+                        Text(
+                            "Boot slots: ${deviceInfo.hasBootSlot?.let { if (it) "متعدد" else "منفرد" } ?: "غير معروف"}" +
+                                if (deviceInfo.currentSlot.isNotBlank()) " — الحالي: ${deviceInfo.currentSlot}" else "",
+                            color = Color(0xFFE1EAF5), fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = Color(0xFF132B45))
             ) {
                 Column(
@@ -485,7 +525,7 @@ private fun OtgProScreen(
                 ) {
                     Text("فحص ملف boot.img", color = Color(0xFF74B7FF), fontWeight = FontWeight.Bold)
                     Text(
-                        "اختر ملفاً من ذاكرة الهاتف لفحص ترويسة Android وحساب SHA-256 محلياً.",
+                        "اختر صورة إقلاع أصلية أو معدّلة لتحليل بنية Android، أحجام kernel/ramdisk، والصفحة وبصمة SHA-256 محلياً.",
                         color = Color(0xFFC3D0E0),
                         fontSize = 13.sp,
                         lineHeight = 19.sp
@@ -524,12 +564,51 @@ private fun OtgProScreen(
                             fontWeight = FontWeight.Bold
                         )
                     }
+                    val imageReady = bootImageInfo.contains("تخطيط الصورة: سليم مبدئياً")
+                    val targetReady = deviceInfo?.product.equals("tiare", ignoreCase = true)
+                    val unlocked = deviceInfo?.unlocked == true
                     Text(
-                        "هذا الإصدار لا يفتح Bootloader ولا يكتب boot.img ولا يفلّش أقسام الهاتف.",
+                        when {
+                            deviceInfo == null -> "افحص Fastboot أولاً لمعرفة حالة الجهاز."
+                            !targetReady -> "الجهاز المكتشف ليس tiare؛ لا تستخدم ملفات Redmi Go عليه."
+                            !unlocked -> "Bootloader ليس مفتوحاً بشكل مؤكد؛ لا يمكن متابعة مرحلة الروت."
+                            !imageReady -> "اختر صورة boot.img سليمة لتحليل بنيتها."
+                            else -> "اكتملت فحوص الهوية والقفل والبنية المبدئية. ما زال يلزم تطابق صورة الإقلاع مع إصدار النظام بدقة."
+                        },
                         color = Color(0xFFD0DCE6),
                         fontSize = 13.sp,
                         lineHeight = 20.sp
                     )
+                    Text(
+                        "هذه النسخة لا تفتح Bootloader ولا تكتب إلى الأقسام. فحص البنية لا يثبت أن الصورة من نفس إصدار النظام أو أنها معدّلة بـ Magisk.",
+                        color = Color(0xFFFFD28A),
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp
+                    )
+                }
+            }
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF10233C))
+            ) {
+                Column(
+                    modifier = Modifier.padding(17.dp),
+                    verticalArrangement = Arrangement.spacedBy(9.dp)
+                ) {
+                    Text("إجراءات غير مدمّرة", color = Color(0xFF74B7FF), fontWeight = FontWeight.Bold)
+                    Text(operationStatus, color = Color(0xFFC3D0E0), fontSize = 13.sp, lineHeight = 19.sp)
+                    OutlinedButton(
+                        onClick = onRebootToSystem,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isBusy && deviceInfo != null
+                    ) { Text("إعادة تشغيل Redmi Go إلى النظام") }
+                    OutlinedButton(
+                        onClick = onRebootToBootloader,
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isBusy && deviceInfo != null
+                    ) { Text("إعادة التشغيل إلى Fastboot") }
                 }
             }
 
