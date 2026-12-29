@@ -757,7 +757,9 @@ private object BootImageAnalyzer {
             .substringBefore('\u0000').trim()
 
         val sanePage = pageSize in 512L..65536L && (pageSize and (pageSize - 1L)) == 0L
-        val saneVersion = headerVersion in 0..2
+        // Redmi Go's Android 8.1 stock boot format uses legacy header v0.
+        // Other header generations are reported but are not marked flash-ready.
+        val saneVersion = headerVersion == 0
         val sizesPresent = kernelSize > 0L && ramdiskSize > 0L
         val computedEnd = if (sanePage) {
             pageSize + alignToPage(kernelSize, pageSize) +
