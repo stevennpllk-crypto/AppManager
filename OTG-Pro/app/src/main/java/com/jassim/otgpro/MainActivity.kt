@@ -546,9 +546,44 @@ private data class FastbootEndpoints(
     val output: UsbEndpoint
 )
 
+private data class FastbootDeviceSnapshot(
+    val product: String,
+    val unlocked: Boolean?,
+    val secure: String,
+    val bootPartitionSize: Long?,
+    val maxDownloadSize: Long?,
+    val hasBootSlot: Boolean?,
+    val currentSlot: String
+)
+
+private data class BootImageInfo(
+    val displayName: String,
+    val sizeBytes: Long,
+    val sha256: String,
+    val hasAndroidMagic: Boolean,
+    val headerVersion: Int,
+    val pageSize: Long,
+    val kernelSize: Long,
+    val ramdiskSize: Long,
+    val secondSize: Long,
+    val productName: String,
+    val layoutValid: Boolean
+)
+
+private data class BootHeaderReport(
+    val version: Int,
+    val pageSize: Long,
+    val kernelSize: Long,
+    val ramdiskSize: Long,
+    val secondSize: Long,
+    val productName: String,
+    val layoutValid: Boolean
+)
+
 private data class FastbootReadResult(
     val status: String,
-    val details: String
+    val details: String,
+    val snapshot: FastbootDeviceSnapshot? = null
 )
 
 private object FastbootUsb {
